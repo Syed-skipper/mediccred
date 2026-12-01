@@ -6,7 +6,7 @@ export function isAdminRole(role) {
   return role === 'ADMIN' || role === 'SUPER_ADMIN';
 }
 
-export function authenticateRequest(req, db, config) {
+export async function authenticateRequest(req, db, config) {
   const authHeader = String(req.headers.authorization || '');
   if (!authHeader.startsWith('Bearer ')) {
     throw new HttpError(401, 'Authentication required', 'UNAUTHORIZED');
@@ -17,12 +17,12 @@ export function authenticateRequest(req, db, config) {
     throw new HttpError(401, 'Invalid or expired access token', 'INVALID_TOKEN');
   }
 
-  const user = db
-    .prepare(
-      `SELECT id, email, display_name, role, status, token_version, created_at
-       FROM users WHERE id = ?`,
-    )
-    .get(claims.sub);
+  const { rows } = await db.query(
+    `SELECT id, email, display_name, role, status, token_version, created_at
+     FROM users WHERE id = $1`,
+    [claims.sub],
+  );
+  const user = rows[0];
 
   if (!user) {
     throw new HttpError(401, 'Account not found', 'UNAUTHORIZED');
@@ -34,13 +34,18 @@ export function authenticateRequest(req, db, config) {
     throw new HttpError(401, 'Session has been revoked', 'TOKEN_REVOKED');
   }
 
-  // Enforce single-device binding for CLIENT accounts when enabled
-  const settings = db.prepare(`SELECT single_device_enforcement FROM app_settings WHERE id = 1`).get();
+  const { rows: settingsRows } = await db.query(
+    `SELECT single_device_enforcement FROM app_settings WHERE id = 1`,
+  );
+  const settings = settingsRows[0];
   const deviceId = cleanString(req.headers['x-device-id'] || '', 128);
+
   if (user.role === 'CLIENT' && settings?.single_device_enforcement && deviceId) {
-    const dev = db
-      .prepare(`SELECT id, is_revoked, is_blocked FROM devices WHERE id = ? AND user_id = ?`)
-      .get(deviceId, user.id);
+    const { rows: devRows } = await db.query(
+      `SELECT id, is_revoked, is_blocked FROM devices WHERE id = $1 AND user_id = $2`,
+      [deviceId, user.id],
+    );
+    const dev = devRows[0];
     if (dev) {
       if (dev.is_blocked) {
         throw new HttpError(403, 'This device is blocked by an administrator', 'DEVICE_BLOCKED');
@@ -48,7 +53,7 @@ export function authenticateRequest(req, db, config) {
       if (dev.is_revoked) {
         throw new HttpError(403, 'This device binding has been revoked', 'DEVICE_REVOKED');
       }
-      db.prepare(`UPDATE devices SET last_active_at = ? WHERE id = ?`).run(new Date().toISOString(), dev.id);
+      await db.query(`UPDATE devices SET last_active_at = NOW() WHERE id = $1`, [dev.id]);
     }
   }
 

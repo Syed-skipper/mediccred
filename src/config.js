@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import path from 'node:path';
 
 function parsePositiveInt(raw, fallback) {
   const n = Number.parseInt(String(raw ?? ''), 10);
@@ -10,6 +9,11 @@ export function loadConfig(overrides = {}) {
   const env = { ...process.env, ...overrides };
   const nodeEnv = env.NODE_ENV || 'development';
   const isProd = nodeEnv === 'production';
+
+  const databaseUrl = String(env.DATABASE_URL || '').trim();
+  if (!databaseUrl && nodeEnv !== 'test') {
+    throw new Error('FATAL: DATABASE_URL is required (e.g. postgres://user:pass@127.0.0.1:5432/mediaccred).');
+  }
 
   let accessSecret = env.JWT_ACCESS_SECRET || '';
   let refreshPepper = env.JWT_REFRESH_PEPPER || '';
@@ -22,8 +26,6 @@ export function loadConfig(overrides = {}) {
     );
   }
 
-  // In development/test without .env secrets, generate ephemeral per-process CSPRNG secrets
-  // so no static/guessable fallback key is ever shipped in source code.
   if (isWeak(accessSecret)) {
     accessSecret = crypto.randomBytes(48).toString('hex');
   }
@@ -36,25 +38,24 @@ export function loadConfig(overrides = {}) {
     .map((o) => o.trim())
     .filter(Boolean);
 
+  const useSsl = String(env.DATABASE_SSL || '').toLowerCase() === 'true';
+  const rejectUnauthorized = String(env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? 'true').toLowerCase() !== 'false';
+
   return {
     nodeEnv,
     isProd,
     host: env.HOST || '127.0.0.1',
     port: parsePositiveInt(env.PORT, 8443),
+    databaseUrl,
+    databaseSsl: useSsl ? { rejectUnauthorized } : false,
     accessSecret,
     refreshPepper,
-    accessTtlSeconds: parsePositiveInt(env.ACCESS_TTL_SECONDS, 900), // 15 minutes
-    refreshTtlSeconds: parsePositiveInt(env.REFRESH_TTL_SECONDS, 60 * 60 * 24 * 7), // 7 days
+    accessTtlSeconds: parsePositiveInt(env.ACCESS_TTL_SECONDS, 900),
+    refreshTtlSeconds: parsePositiveInt(env.REFRESH_TTL_SECONDS, 60 * 60 * 24 * 7),
     corsOrigins,
     trustProxy: String(env.TRUST_PROXY || '').toLowerCase() === 'true',
-    dbPath:
-      env.DB_PATH === ':memory:'
-        ? ':memory:'
-        : env.DB_PATH
-        ? path.resolve(env.DB_PATH)
-        : path.resolve('./data/mediaccred.sqlite'),
     rateLimitWindowMs: parsePositiveInt(env.RATE_LIMIT_WINDOW_MS, 60_000),
-    rateLimitMaxRequests: parsePositiveInt(env.RATE_LIMIT_MAX_REQUESTS, 120),
+    rateLimitMaxRequests: parsePositiveInt(env.RATE_LIMIT_MAX_REQUESTS, 240),
     loginMaxAttempts: parsePositiveInt(env.LOGIN_MAX_ATTEMPTS, 5),
     loginLockoutMinutes: parsePositiveInt(env.LOGIN_LOCKOUT_MINUTES, 15),
   };

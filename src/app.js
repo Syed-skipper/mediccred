@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { openDatabase } from './db/database.js';
+import { createPool } from './db/pool.js';
 import {
   applySecurityHeaders,
   createRateLimiter,
@@ -13,8 +13,8 @@ import { handleAuthRoutes } from './routes/auth.js';
 import { handleClientRoutes } from './routes/client.js';
 import { handleQuestionRoutes } from './routes/questions.js';
 
-export function createApp(config) {
-  const db = openDatabase(config.dbPath);
+export function createApp(config, customDb = null) {
+  const db = customDb || createPool(config);
   const checkLimit = createRateLimiter(config.rateLimitWindowMs, config.rateLimitMaxRequests);
 
   async function handleRequest(req, res) {
@@ -36,9 +36,11 @@ export function createApp(config) {
     }
 
     let pathname;
+    let query;
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       pathname = url.pathname;
+      query = url.searchParams;
     } catch {
       sendJson(res, 400, { error: 'Invalid URL', code: 'INVALID_URL', requestId }, requestId);
       return;
@@ -52,6 +54,7 @@ export function createApp(config) {
     const ctx = {
       method: req.method || 'GET',
       pathname,
+      query,
       db,
       config,
       ip,
@@ -74,15 +77,12 @@ export function createApp(config) {
         sendJson(res, err.status, { error: err.message, code: err.code, requestId }, requestId);
         return;
       }
-      // Never leak stack traces or SQL details in API responses
       console.error(`[${requestId}] Unhandled error:`, err);
-      sendJson(res, 500, { error: 'Internal server error', code: err.code || 'INTERNAL_ERROR', requestId }, requestId);
+      sendJson(res, 500, { error: 'Internal server error', code: 'INTERNAL_ERROR', requestId }, requestId);
     }
   }
 
   const server = http.createServer(handleRequest);
-
-  // Mitigate Slowloris / slow-body attacks
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../src/config.js';
-import { openDatabase, writeAudit } from '../src/db/database.js';
+import { runMigrations } from '../src/db/migrator.js';
+import { createPool, writeAudit } from '../src/db/pool.js';
 import { generateId, hashPassword, validatePasswordStrength } from '../src/security/crypto.js';
 import { cleanString, isValidEmail } from '../src/security/sanitize.js';
 
@@ -31,25 +32,26 @@ if (pwErr) {
 }
 
 const config = loadConfig();
-const db = openDatabase(config.dbPath);
+const pool = createPool(config);
 
 try {
-  const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get(email);
-  if (existing) {
+  await runMigrations(pool);
+  const { rows } = await pool.query(`SELECT id FROM users WHERE email = $1`, [email]);
+  if (rows.length > 0) {
     console.error(`Account already exists for ${email}`);
     process.exit(1);
   }
 
   const id = generateId('usr');
   const pwHash = await hashPassword(password);
-  const nowIso = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO users (id, email, display_name, password_hash, role, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'SUPER_ADMIN', 'ACTIVE', ?, ?)`,
-  ).run(id, email, displayName, pwHash, nowIso, nowIso);
+  await pool.query(
+    `INSERT INTO users (id, email, display_name, password_hash, role, status)
+     VALUES ($1, $2, $3, $4, 'SUPER_ADMIN', 'ACTIVE')`,
+    [id, email, displayName, pwHash],
+  );
 
-  writeAudit(db, {
+  await writeAudit(pool, {
     actorId: id,
     actorEmail: email,
     action: 'Bootstrapped SUPER_ADMIN account via CLI',
@@ -57,5 +59,5 @@ try {
 
   console.log(`Created SUPER_ADMIN account for ${email} (id: ${id})`);
 } finally {
-  db.close();
+  await pool.end();
 }

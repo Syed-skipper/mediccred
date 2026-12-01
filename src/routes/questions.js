@@ -1,4 +1,4 @@
-import { writeAudit } from '../db/database.js';
+import { withTransaction, writeAudit } from '../db/pool.js';
 import { authenticateRequest, isAdminRole, requireRole } from '../middleware/auth.js';
 import { HttpError, readJsonBody, sendJson } from '../middleware/security.js';
 import { generateId } from '../security/crypto.js';
@@ -6,12 +6,33 @@ import { cleanString } from '../security/sanitize.js';
 
 const VALID_STATUSES = new Set(['DRAFT', 'PUBLISHED', 'ARCHIVED']);
 
-function hydrateQuestions(db, rows) {
+async function hydrateQuestions(db, rows) {
   if (rows.length === 0) return [];
-  const optStmt = db.prepare(
+  const ids = rows.map((r) => r.id);
+  const { rows: optRows } = await db.query(
     `SELECT id, question_id, sort_order, ru_text, en_text, is_correct
-     FROM question_options WHERE question_id = ? ORDER BY sort_order ASC`,
+     FROM question_options
+     WHERE question_id = ANY($1::text[])
+     ORDER BY question_id, sort_order ASC`,
+    [ids],
   );
+
+  const byQuestion = new Map();
+  for (const o of optRows) {
+    let list = byQuestion.get(o.question_id);
+    if (!list) {
+      list = [];
+      byQuestion.set(o.question_id, list);
+    }
+    list.push({
+      id: o.id,
+      order: o.sort_order,
+      ruText: o.ru_text,
+      enText: o.en_text,
+      isCorrect: Boolean(o.is_correct),
+    });
+  }
+
   return rows.map((q) => ({
     id: q.id,
     sourceNumber: q.source_number,
@@ -22,37 +43,116 @@ function hydrateQuestions(db, rows) {
     status: q.status,
     revision: q.revision,
     bankVersion: q.bank_version,
-    createdAt: q.created_at,
-    updatedAt: q.updated_at,
-    options: optStmt.all(q.id).map((o) => ({
-      id: o.id,
-      order: o.sort_order,
-      ruText: o.ru_text,
-      enText: o.en_text,
-      isCorrect: Boolean(o.is_correct),
-    })),
+    createdAt: q.created_at instanceof Date ? q.created_at.toISOString() : q.created_at,
+    updatedAt: q.updated_at instanceof Date ? q.updated_at.toISOString() : q.updated_at,
+    options: byQuestion.get(q.id) ?? [],
   }));
 }
 
 export async function handleQuestionRoutes(req, res, ctx) {
-  const { method, pathname, db, config, ip, requestId } = ctx;
+  const { method, pathname, query, db, config, ip, requestId } = ctx;
+
+  // Keyset-paginated incremental sync endpoint designed for 5,000 - 50,000+ questions
+  if (method === 'GET' && pathname === '/api/v1/sync/questions') {
+    const user = await authenticateRequest(req, db, config);
+    const isAdmin = isAdminRole(user.role);
+
+    const sinceRaw = query.get('since');
+    const cursorUpdatedAt = query.get('cursorUpdatedAt');
+    const cursorId = query.get('cursorId');
+    const rawLimit = Number.parseInt(query.get('limit') || '500', 10);
+    const limit = Math.min(1000, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 500));
+
+    const params = [];
+    const where = [];
+
+    if (!isAdmin) {
+      // Initial full download pulls PUBLISHED only; incremental delta pulls PUBLISHED + ARCHIVED
+      // so archived/removed questions are pruned cleanly on the client without leaking DRAFTs.
+      if (sinceRaw) {
+        where.push(`status IN ('PUBLISHED', 'ARCHIVED')`);
+      } else {
+        where.push(`status = 'PUBLISHED'`);
+      }
+    }
+
+    if (sinceRaw) {
+      const d = new Date(sinceRaw);
+      if (Number.isNaN(d.getTime())) {
+        throw new HttpError(400, 'Invalid since timestamp', 'INVALID_INPUT');
+      }
+      params.push(d.toISOString());
+      where.push(`updated_at > $${params.length}::timestamptz`);
+    }
+
+    if (cursorUpdatedAt && cursorId) {
+      const d = new Date(cursorUpdatedAt);
+      if (Number.isNaN(d.getTime())) {
+        throw new HttpError(400, 'Invalid cursorUpdatedAt timestamp', 'INVALID_INPUT');
+      }
+      params.push(d.toISOString(), cursorId);
+      where.push(`(updated_at, id) > ($${params.length - 1}::timestamptz, $${params.length})`);
+    }
+
+    params.push(limit + 1);
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const { rows } = await db.query(
+      `SELECT * FROM questions
+       ${whereSql}
+       ORDER BY updated_at ASC, id ASC
+       LIMIT $${params.length}`,
+      params,
+    );
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const hydrated = await hydrateQuestions(db, pageRows);
+    const last = hydrated[hydrated.length - 1];
+
+    const [{ rows: metaRows }, { rows: bankRows }] = await Promise.all([
+      db.query(`SELECT COUNT(*)::int AS total_published FROM questions WHERE status = 'PUBLISHED'`),
+      db.query(`SELECT COALESCE(MAX(version), 1)::int AS latest_version FROM question_banks`),
+    ]);
+
+    sendJson(
+      res,
+      200,
+      {
+        questions: hydrated,
+        hasMore,
+        nextCursor: hasMore && last ? { updatedAt: last.updatedAt, id: last.id } : null,
+        totalPublished: metaRows[0]?.total_published ?? 0,
+        latestBankVersion: bankRows[0]?.latest_version ?? 1,
+        serverTime: new Date().toISOString(),
+      },
+      requestId,
+    );
+    return true;
+  }
 
   if (method === 'GET' && pathname === '/api/v1/questions') {
-    const user = authenticateRequest(req, db, config);
-    const rows = isAdminRole(user.role)
-      ? db.prepare(`SELECT * FROM questions ORDER BY COALESCE(source_number, 999999) ASC, created_at DESC`).all()
-      : db
-          .prepare(
-            `SELECT * FROM questions WHERE status = 'PUBLISHED' ORDER BY COALESCE(source_number, 999999) ASC, created_at DESC`,
-          )
-          .all();
+    const user = await authenticateRequest(req, db, config);
+    const rawLimit = Number.parseInt(query.get('limit') || '500', 10);
+    const limit = Math.min(2000, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 500));
+    const rawOffset = Number.parseInt(query.get('offset') || '0', 10);
+    const offset = Math.max(0, Number.isFinite(rawOffset) ? rawOffset : 0);
 
-    sendJson(res, 200, { questions: hydrateQuestions(db, rows) }, requestId);
+    const { rows } = isAdminRole(user.role)
+      ? await db.query(
+          `SELECT * FROM questions ORDER BY COALESCE(source_number, 999999) ASC, created_at DESC LIMIT $1 OFFSET $2`,
+          [limit, offset],
+        )
+      : await db.query(
+          `SELECT * FROM questions WHERE status = 'PUBLISHED' ORDER BY COALESCE(source_number, 999999) ASC, created_at DESC LIMIT $1 OFFSET $2`,
+          [limit, offset],
+        );
+
+    sendJson(res, 200, { questions: await hydrateQuestions(db, rows) }, requestId);
     return true;
   }
 
   if (method === 'POST' && pathname === '/api/v1/questions') {
-    const user = authenticateRequest(req, db, config);
+    const user = await authenticateRequest(req, db, config);
     requireRole(user, ['SUPER_ADMIN', 'ADMIN']);
 
     const body = await readJsonBody(req, 65_536);
@@ -63,9 +163,6 @@ export async function handleQuestionRoutes(req, res, ctx) {
     const status = VALID_STATUSES.has(body.status) ? body.status : 'DRAFT';
     const options = Array.isArray(body.options) ? body.options : [];
 
-    if (!ruText || options.length < 2 || options.length > 8) {
-      throw new HttpError(400, 'ruText and 2-8 options are required', 'INVALID_INPUT');
-    }
     const normalizedOpts = options
       .map((o, idx) => ({
         ruText: cleanString(o?.ruText, 1000),
@@ -75,59 +172,56 @@ export async function handleQuestionRoutes(req, res, ctx) {
       }))
       .filter((o) => o.ruText.length > 0);
 
-    if (normalizedOpts.length < 2 || !normalizedOpts.some((o) => o.isCorrect)) {
-      throw new HttpError(400, 'At least 2 non-empty options and 1 correct option required', 'INVALID_INPUT');
+    if (!ruText || normalizedOpts.length < 2 || normalizedOpts.length > 8 || !normalizedOpts.some((o) => o.isCorrect)) {
+      throw new HttpError(400, 'Valid ruText, 2-8 options, and 1 correct option are required', 'INVALID_INPUT');
     }
 
-    const maxRow = db.prepare(`SELECT COALESCE(MAX(source_number), 0) AS max_num FROM questions`).get();
-    const bankRow = db.prepare(`SELECT COALESCE(MAX(version), 1) AS ver FROM question_banks`).get();
     const qId = generateId('q');
-    const sourceNum = Number(maxRow.max_num) + 1;
-    const nowIso = new Date().toISOString();
+    const savedRow = await withTransaction(db, async (client) => {
+      const { rows: maxRows } = await client.query(`SELECT COALESCE(MAX(source_number), 0)::int AS max_num FROM questions`);
+      const { rows: bankRows } = await client.query(`SELECT COALESCE(MAX(version), 1)::int AS ver FROM question_banks`);
+      const sourceNum = maxRows[0].max_num + 1;
 
-    db.exec('BEGIN');
-    try {
-      db.prepare(
-        `INSERT INTO questions (id, source_number, ru_text, en_text, category, explanation, status, revision, bank_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      ).run(qId, sourceNum, ruText, enText, category, explanation, status, bankRow.ver, nowIso, nowIso);
-
-      const insOpt = db.prepare(
-        `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+      const { rows: inserted } = await client.query(
+        `INSERT INTO questions (id, source_number, ru_text, en_text, category, explanation, status, revision, bank_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)
+         RETURNING *`,
+        [qId, sourceNum, ruText, enText, category, explanation, status, bankRows[0].ver],
       );
-      for (const opt of normalizedOpts) {
-        insOpt.run(generateId('opt'), qId, opt.order, opt.ruText, opt.enText, opt.isCorrect ? 1 : 0);
-      }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
 
-    writeAudit(db, { actorId: user.id, actorEmail: user.email, action: 'Created question', target: `#${sourceNum}`, ip });
-    const saved = db.prepare(`SELECT * FROM questions WHERE id = ?`).get(qId);
-    sendJson(res, 201, { question: hydrateQuestions(db, [saved])[0] }, requestId);
+      for (const opt of normalizedOpts) {
+        await client.query(
+          `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [generateId('opt'), qId, opt.order, opt.ruText, opt.enText, opt.isCorrect],
+        );
+      }
+      return inserted[0];
+    });
+
+    await writeAudit(db, {
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'Created question',
+      target: `#${savedRow.source_number}`,
+      ip,
+    });
+    const hydrated = await hydrateQuestions(db, [savedRow]);
+    sendJson(res, 201, { question: hydrated[0] }, requestId);
     return true;
   }
 
   const updateMatch = pathname.match(/^\/api\/v1\/questions\/([a-zA-Z0-9_-]+)$/);
   if (method === 'PUT' && updateMatch) {
-    const user = authenticateRequest(req, db, config);
+    const user = await authenticateRequest(req, db, config);
     requireRole(user, ['SUPER_ADMIN', 'ADMIN']);
 
     const qId = updateMatch[1];
-    const existing = db.prepare(`SELECT * FROM questions WHERE id = ?`).get(qId);
-    if (!existing) {
-      throw new HttpError(404, 'Question not found', 'NOT_FOUND');
-    }
-
     const body = await readJsonBody(req, 65_536);
     const ruText = cleanString(body.ruText, 2000);
     const enText = cleanString(body.enText, 2000) || null;
     const category = cleanString(body.category, 100) || 'General Medicine';
     const explanation = cleanString(body.explanation, 4000) || null;
-    const status = VALID_STATUSES.has(body.status) ? body.status : existing.status;
     const options = Array.isArray(body.options) ? body.options : [];
 
     const normalizedOpts = options
@@ -143,38 +237,40 @@ export async function handleQuestionRoutes(req, res, ctx) {
       throw new HttpError(400, 'Invalid question or options', 'INVALID_INPUT');
     }
 
-    const nowIso = new Date().toISOString();
-    db.exec('BEGIN');
-    try {
-      db.prepare(
-        `UPDATE questions
-         SET ru_text = ?, en_text = ?, category = ?, explanation = ?, status = ?, revision = revision + 1, updated_at = ?
-         WHERE id = ?`,
-      ).run(ruText, enText, category, explanation, status, nowIso, qId);
-
-      db.prepare(`DELETE FROM question_options WHERE question_id = ?`).run(qId);
-      const insOpt = db.prepare(
-        `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      for (const opt of normalizedOpts) {
-        insOpt.run(generateId('opt'), qId, opt.order, opt.ruText, opt.enText, opt.isCorrect ? 1 : 0);
+    const updatedRow = await withTransaction(db, async (client) => {
+      const { rows: existingRows } = await client.query(`SELECT * FROM questions WHERE id = $1`, [qId]);
+      if (!existingRows[0]) {
+        throw new HttpError(404, 'Question not found', 'NOT_FOUND');
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      const nextStatus = VALID_STATUSES.has(body.status) ? body.status : existingRows[0].status;
+      const { rows: updated } = await client.query(
+        `UPDATE questions
+         SET ru_text = $1, en_text = $2, category = $3, explanation = $4, status = $5,
+             revision = revision + 1, updated_at = NOW()
+         WHERE id = $6
+         RETURNING *`,
+        [ruText, enText, category, explanation, nextStatus, qId],
+      );
+      await client.query(`DELETE FROM question_options WHERE question_id = $1`, [qId]);
+      for (const opt of normalizedOpts) {
+        await client.query(
+          `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [generateId('opt'), qId, opt.order, opt.ruText, opt.enText, opt.isCorrect],
+        );
+      }
+      return updated[0];
+    });
 
-    writeAudit(db, { actorId: user.id, actorEmail: user.email, action: 'Updated question', target: qId, ip });
-    const updated = db.prepare(`SELECT * FROM questions WHERE id = ?`).get(qId);
-    sendJson(res, 200, { question: hydrateQuestions(db, [updated])[0] }, requestId);
+    await writeAudit(db, { actorId: user.id, actorEmail: user.email, action: 'Updated question', target: qId, ip });
+    const hydrated = await hydrateQuestions(db, [updatedRow]);
+    sendJson(res, 200, { question: hydrated[0] }, requestId);
     return true;
   }
 
   const statusMatch = pathname.match(/^\/api\/v1\/questions\/([a-zA-Z0-9_-]+)\/status$/);
   if (method === 'PATCH' && statusMatch) {
-    const user = authenticateRequest(req, db, config);
+    const user = await authenticateRequest(req, db, config);
     requireRole(user, ['SUPER_ADMIN', 'ADMIN']);
 
     const qId = statusMatch[1];
@@ -182,52 +278,51 @@ export async function handleQuestionRoutes(req, res, ctx) {
     if (!VALID_STATUSES.has(body.status)) {
       throw new HttpError(400, 'Invalid status', 'INVALID_INPUT');
     }
-    const resUpdate = db
-      .prepare(`UPDATE questions SET status = ?, updated_at = ? WHERE id = ?`)
-      .run(body.status, new Date().toISOString(), qId);
-    if (resUpdate.changes === 0) {
+    const result = await db.query(
+      `UPDATE questions SET status = $1, revision = revision + 1, updated_at = NOW() WHERE id = $2`,
+      [body.status, qId],
+    );
+    if (result.rowCount === 0) {
       throw new HttpError(404, 'Question not found', 'NOT_FOUND');
     }
-    writeAudit(db, { actorId: user.id, actorEmail: user.email, action: `Set question status to ${body.status}`, target: qId, ip });
+    await writeAudit(db, {
+      actorId: user.id,
+      actorEmail: user.email,
+      action: `Set question status to ${body.status}`,
+      target: qId,
+      ip,
+    });
     sendJson(res, 200, { success: true }, requestId);
     return true;
   }
 
   if (method === 'POST' && pathname === '/api/v1/questions/import') {
-    const user = authenticateRequest(req, db, config);
+    const user = await authenticateRequest(req, db, config);
     requireRole(user, ['SUPER_ADMIN', 'ADMIN']);
 
-    const body = await readJsonBody(req, 1_048_576);
+    const body = await readJsonBody(req, 2_097_152);
     const items = Array.isArray(body.questions) ? body.questions : [];
     const publishImmediately = Boolean(body.publishImmediately);
-    if (items.length === 0 || items.length > 1000) {
-      throw new HttpError(400, 'Provide between 1 and 1000 questions', 'INVALID_INPUT');
+    if (items.length === 0 || items.length > 2000) {
+      throw new HttpError(400, 'Provide between 1 and 2000 questions per batch', 'INVALID_INPUT');
     }
 
-    const existingRu = new Set(
-      db.prepare(`SELECT LOWER(TRIM(ru_text)) AS t FROM questions`).all().map((r) => r.t),
-    );
-    let nextNum = Number(db.prepare(`SELECT COALESCE(MAX(source_number), 0) AS m FROM questions`).get().m) + 1;
-    const bankVer = Number(db.prepare(`SELECT COALESCE(MAX(version), 1) AS v FROM question_banks`).get().v);
-    const nowIso = new Date().toISOString();
+    const summary = await withTransaction(db, async (client) => {
+      const { rows: existingRows } = await client.query(`SELECT LOWER(TRIM(ru_text)) AS t FROM questions`);
+      const existingRu = new Set(existingRows.map((r) => r.t));
 
-    let importedCount = 0;
-    let duplicateCount = 0;
-    let invalidCount = 0;
-    const errors = [];
+      const { rows: maxRows } = await client.query(`SELECT COALESCE(MAX(source_number), 0)::int AS m FROM questions`);
+      const { rows: bankRows } = await client.query(`SELECT COALESCE(MAX(version), 1)::int AS v FROM question_banks`);
+      let nextNum = maxRows[0].m + 1;
+      const bankVer = bankRows[0].v;
 
-    const insQ = db.prepare(
-      `INSERT INTO questions (id, source_number, ru_text, en_text, category, explanation, status, revision, bank_version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-    );
-    const insOpt = db.prepare(
-      `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    );
+      let importedCount = 0;
+      let duplicateCount = 0;
+      let invalidCount = 0;
+      const errors = [];
 
-    db.exec('BEGIN');
-    try {
-      items.forEach((item, idx) => {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
         const ru = cleanString(item?.ruText, 2000);
         const en = cleanString(item?.enText, 2000) || null;
         const cat = cleanString(item?.category, 100) || 'General Medicine';
@@ -246,85 +341,90 @@ export async function handleQuestionRoutes(req, res, ctx) {
         if (!ru || opts.length < 2 || !opts.some((o) => o.isCorrect)) {
           invalidCount += 1;
           errors.push(`Item ${idx + 1}: invalid question or options`);
-          return;
+          continue;
         }
         if (existingRu.has(ru.toLowerCase())) {
           duplicateCount += 1;
-          return;
+          continue;
         }
         existingRu.add(ru.toLowerCase());
         const qId = generateId('q');
-        insQ.run(
-          qId,
-          nextNum++,
-          ru,
-          en,
-          cat,
-          exp,
-          publishImmediately ? 'PUBLISHED' : 'DRAFT',
-          bankVer,
-          nowIso,
-          nowIso,
+        await client.query(
+          `INSERT INTO questions (id, source_number, ru_text, en_text, category, explanation, status, revision, bank_version)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)`,
+          [qId, nextNum++, ru, en, cat, exp, publishImmediately ? 'PUBLISHED' : 'DRAFT', bankVer],
         );
         for (const o of opts) {
-          insOpt.run(generateId('opt'), qId, o.order, o.ru, o.en, o.isCorrect ? 1 : 0);
+          await client.query(
+            `INSERT INTO question_options (id, question_id, sort_order, ru_text, en_text, is_correct)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [generateId('opt'), qId, o.order, o.ru, o.en, o.isCorrect],
+          );
         }
         importedCount += 1;
-      });
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      }
 
-    writeAudit(db, {
+      return { importedCount, duplicateCount, invalidCount, errors };
+    });
+
+    await writeAudit(db, {
       actorId: user.id,
       actorEmail: user.email,
       action: 'Bulk imported questions',
-      detail: `${importedCount} imported, ${duplicateCount} duplicates`,
+      detail: `${summary.importedCount} imported, ${summary.duplicateCount} duplicates`,
       ip,
     });
-    sendJson(res, 200, { importedCount, duplicateCount, invalidCount, errors }, requestId);
+    sendJson(res, 200, summary, requestId);
     return true;
   }
 
   if (method === 'GET' && pathname === '/api/v1/banks') {
-    authenticateRequest(req, db, config);
-    const banks = db.prepare(`SELECT * FROM question_banks ORDER BY version DESC`).all().map((b) => ({
-      version: b.version,
-      questionCount: b.question_count,
-      publishedBy: b.published_by,
-      publishedAt: b.published_at,
-    }));
-    sendJson(res, 200, { banks }, requestId);
+    await authenticateRequest(req, db, config);
+    const { rows } = await db.query(`SELECT * FROM question_banks ORDER BY version DESC`);
+    sendJson(
+      res,
+      200,
+      {
+        banks: rows.map((b) => ({
+          version: b.version,
+          questionCount: b.question_count,
+          publishedBy: b.published_by,
+          publishedAt: b.published_at instanceof Date ? b.published_at.toISOString() : b.published_at,
+        })),
+      },
+      requestId,
+    );
     return true;
   }
 
   if (method === 'POST' && pathname === '/api/v1/banks/publish') {
-    const user = authenticateRequest(req, db, config);
+    const user = await authenticateRequest(req, db, config);
     requireRole(user, ['SUPER_ADMIN', 'ADMIN']);
 
-    const nextVer = Number(db.prepare(`SELECT COALESCE(MAX(version), 0) AS v FROM question_banks`).get().v) + 1;
-    const nowIso = new Date().toISOString();
-    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM questions WHERE status = 'PUBLISHED'`).get();
+    const bank = await withTransaction(db, async (client) => {
+      const { rows: verRows } = await client.query(`SELECT COALESCE(MAX(version), 0)::int AS v FROM question_banks`);
+      const nextVer = verRows[0].v + 1;
+      const { rows: cntRows } = await client.query(`SELECT COUNT(*)::int AS cnt FROM questions WHERE status = 'PUBLISHED'`);
+      const cnt = cntRows[0].cnt;
 
-    db.exec('BEGIN');
-    try {
-      db.prepare(`UPDATE questions SET bank_version = ?, updated_at = ? WHERE status = 'PUBLISHED'`).run(nextVer, nowIso);
-      db.prepare(
-        `INSERT INTO question_banks (version, question_count, published_by, published_at) VALUES (?, ?, ?, ?)`,
-      ).run(nextVer, Number(countRow.cnt), user.email, nowIso);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      await client.query(
+        `UPDATE questions SET bank_version = $1, updated_at = NOW() WHERE status = 'PUBLISHED'`,
+        [nextVer],
+      );
+      const { rows: inserted } = await client.query(
+        `INSERT INTO question_banks (version, question_count, published_by, published_at)
+         VALUES ($1, $2, $3, NOW())
+         RETURNING *`,
+        [nextVer, cnt, user.email],
+      );
+      return inserted[0];
+    });
 
-    writeAudit(db, {
+    await writeAudit(db, {
       actorId: user.id,
       actorEmail: user.email,
       action: 'Published question bank',
-      target: `v${nextVer}`,
+      target: `v${bank.version}`,
       ip,
     });
     sendJson(
@@ -332,10 +432,10 @@ export async function handleQuestionRoutes(req, res, ctx) {
       201,
       {
         bank: {
-          version: nextVer,
-          questionCount: Number(countRow.cnt),
-          publishedBy: user.email,
-          publishedAt: nowIso,
+          version: bank.version,
+          questionCount: bank.question_count,
+          publishedBy: bank.published_by,
+          publishedAt: bank.published_at instanceof Date ? bank.published_at.toISOString() : bank.published_at,
         },
       },
       requestId,

@@ -1,44 +1,49 @@
-# Medical Accreditation Backend (Node.js)
+# Medical Accreditation Backend (Node.js + PostgreSQL)
 
-Zero-dependency, hardened Node.js backend (`>=22.12`) powered by built-in `node:http`, `node:crypto`, and `node:sqlite`.
+Hardened Node.js backend (`>=22.12`) powered by built-in `node:http`, `node:crypto`, and native **PostgreSQL (`pg`)** for both local Windows development and production.
 
-## Security Architecture
+## Security & Sync Architecture
 
-- **Zero external runtime dependencies**: Eliminates third-party `npm` supply-chain CVEs.
-- **Strong password hashing**: `crypto.scrypt` (`N=16384, r=8, p=1, keylen=64`) with per-user CSPRNG salt and `crypto.timingSafeEqual` verification, plus constant-time dummy verification for unknown emails.
+- **PostgreSQL single source of truth** (`DATABASE_URL` + SQL migrations in `migrations/`).
+- **Strong password hashing**: `crypto.scrypt` (`N=16384, r=8, p=1, keylen=64`) with per-user CSPRNG salt and `crypto.timingSafeEqual`.
 - **Short-lived HS256 JWT + Rotating Refresh Tokens**:
   - 15-minute access tokens verified strictly for `alg=HS256`, `iss`, `aud`, `exp`, `nbf`, and `token_version`.
-  - 7-day opaque refresh tokens stored HMAC-SHA256-hashed in SQLite with **reuse detection** (replay revokes the entire token family and bumps `token_version`).
+  - 7-day opaque refresh tokens stored HMAC-SHA256-hashed with **reuse detection** (replay revokes the entire token family).
 - **Brute-Force & Rate Limiting**: Sliding-window per-IP rate limiting + account lockout after 5 failed logins.
-- **Injection & Prototype Pollution Defense**: 100% parameterized SQLite prepared statements, strict `Content-Type: application/json`, payload size limits, and recursive `__proto__` / `constructor` / `prototype` key stripping.
-- **Role-Based Access Control (RBAC)** + **Single-Device Binding** + **Audit Logging**.
+- **Keyset-Paginated Incremental Sync (`GET /api/v1/sync/questions`)**: Scales to 50,000+ questions using `(updated_at, id)` cursor pagination and batched option hydration.
+- **Conflict Resolution & Idempotency**:
+  - Question bank uses server-wins versioning (`revision`, `updated_at`, `ARCHIVED` pruning).
+  - Study progress (`POST /api/v1/study/sync`) resolves per-question conflicts via newest `updatedAt` timestamp.
+  - Mock test submissions (`POST /api/v1/attempts`) are idempotent on client-generated attempt IDs so retry queues never duplicate records.
 
-## Quick Start
+## Local Setup (Native Windows PostgreSQL)
 
-1. Copy `.env.example` to `.env`:
+1. Install dependencies:
+   ```powershell
+   npm install
+   ```
+2. Create the local database in PostgreSQL (e.g. via `psql` or pgAdmin):
+   ```sql
+   CREATE DATABASE mediaccred;
+   ```
+3. Copy `.env.example` to `.env` and set `DATABASE_URL`, `JWT_ACCESS_SECRET`, and `JWT_REFRESH_PEPPER`:
    ```powershell
    copy .env.example .env
-   ```
-2. Generate two distinct 64+ character secrets for `JWT_ACCESS_SECRET` and `JWT_REFRESH_PEPPER`:
-   ```powershell
    node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
    ```
-3. Bootstrap your initial `SUPER_ADMIN` user (no public admin-creation endpoint exists):
+4. Run database migrations:
+   ```powershell
+   npm run migrate
+   ```
+5. Bootstrap your initial `SUPER_ADMIN` account:
    ```powershell
    npm run create-admin -- --email admin@yourdomain.com --password "YourStrongPassword123" --name "Super Admin"
    ```
-4. Start the server:
+6. Start the API server:
    ```powershell
    npm start
    ```
-5. Run the security & API test suite:
+7. Run tests (`DATABASE_URL` optional; uses an in-memory test harness if unset):
    ```powershell
    npm test
    ```
-
-## Production Deployment Checklist
-
-- Place behind a **TLS-terminating reverse proxy** (Caddy, Nginx, or Cloudflare) using HTTPS (`TRUST_PROXY=true`, `NODE_ENV=production`).
-- Set `CORS_ORIGINS` strictly to your trusted domain(s).
-- Configure automated encrypted backups of `DB_PATH` (`./data/mediaccred.sqlite`).
-- Point the mobile app's `EXPO_PUBLIC_API_URL` in `project/.env` to `https://api.yourdomain.com`.

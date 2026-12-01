@@ -1,4 +1,4 @@
-import { writeAudit } from '../db/database.js';
+import { writeAudit } from '../db/pool.js';
 import { authenticateRequest, requireRole } from '../middleware/auth.js';
 import { HttpError, readJsonBody, sendJson } from '../middleware/security.js';
 import { generateId, hashPassword, validatePasswordStrength } from '../security/crypto.js';
@@ -11,12 +11,12 @@ export async function handleAdminRoutes(req, res, ctx) {
   const { method, pathname, db, config, ip, requestId } = ctx;
 
   if (method === 'GET' && pathname === '/api/v1/users') {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
-    const rows = db
-      .prepare(`SELECT id, email, display_name, role, status, last_login_at, created_at FROM users ORDER BY created_at DESC`)
-      .all();
+    const { rows } = await db.query(
+      `SELECT id, email, display_name, role, status, last_login_at, created_at FROM users ORDER BY created_at DESC`,
+    );
 
     sendJson(
       res,
@@ -30,12 +30,12 @@ export async function handleAdminRoutes(req, res, ctx) {
           role: u.role,
           status: u.status,
           uniqueId: u.id.slice(0, 8).toUpperCase(),
-          lastLoginAt: u.last_login_at,
+          lastLoginAt: u.last_login_at instanceof Date ? u.last_login_at.toISOString() : u.last_login_at,
           lastSyncAt: null,
           device: null,
           studyProgress: null,
           mockTestSummary: null,
-          createdAt: u.created_at,
+          createdAt: u.created_at instanceof Date ? u.created_at.toISOString() : u.created_at,
         })),
       },
       requestId,
@@ -44,7 +44,7 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'POST' && pathname === '/api/v1/users') {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
     const body = await readJsonBody(req, 16_384);
@@ -64,21 +64,23 @@ export async function handleAdminRoutes(req, res, ctx) {
       throw new HttpError(400, pwErr, 'WEAK_PASSWORD');
     }
 
-    const exists = db.prepare(`SELECT id FROM users WHERE email = ?`).get(email);
-    if (exists) {
+    const { rows: existsRows } = await db.query(`SELECT id FROM users WHERE email = $1`, [email]);
+    if (existsRows.length > 0) {
       throw new HttpError(409, 'Email is already registered', 'CONFLICT');
     }
 
     const id = generateId('usr');
     const pwHash = await hashPassword(password);
-    const nowIso = new Date().toISOString();
+    const { rows: inserted } = await db.query(
+      `INSERT INTO users (id, email, display_name, password_hash, role, status)
+       VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
+       RETURNING created_at`,
+      [id, email, displayName, pwHash, role],
+    );
+    const createdAt =
+      inserted[0].created_at instanceof Date ? inserted[0].created_at.toISOString() : inserted[0].created_at;
 
-    db.prepare(
-      `INSERT INTO users (id, email, display_name, password_hash, role, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
-    ).run(id, email, displayName, pwHash, role, nowIso, nowIso);
-
-    writeAudit(db, {
+    await writeAudit(db, {
       actorId: caller.id,
       actorEmail: caller.email,
       action: 'Created user account',
@@ -100,11 +102,11 @@ export async function handleAdminRoutes(req, res, ctx) {
           status: 'ACTIVE',
           uniqueId: id.slice(0, 8).toUpperCase(),
           lastLoginAt: null,
-          lastSyncAt: nowIso,
+          lastSyncAt: createdAt,
           device: null,
           studyProgress: null,
           mockTestSummary: null,
-          createdAt: nowIso,
+          createdAt,
         },
       },
       requestId,
@@ -114,7 +116,7 @@ export async function handleAdminRoutes(req, res, ctx) {
 
   const userStatusMatch = pathname.match(/^\/api\/v1\/users\/([a-zA-Z0-9_-]+)\/status$/);
   if (method === 'PATCH' && userStatusMatch) {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
     const targetId = userStatusMatch[1];
@@ -122,7 +124,8 @@ export async function handleAdminRoutes(req, res, ctx) {
       throw new HttpError(400, 'Cannot modify your own status here', 'INVALID_INPUT');
     }
 
-    const target = db.prepare(`SELECT id, email, role FROM users WHERE id = ?`).get(targetId);
+    const { rows: targetRows } = await db.query(`SELECT id, email, role FROM users WHERE id = $1`, [targetId]);
+    const target = targetRows[0];
     if (!target) {
       throw new HttpError(404, 'User not found', 'NOT_FOUND');
     }
@@ -135,20 +138,17 @@ export async function handleAdminRoutes(req, res, ctx) {
       throw new HttpError(400, 'Invalid account status', 'INVALID_INPUT');
     }
 
-    const nowIso = new Date().toISOString();
-    db.prepare(`UPDATE users SET status = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?`).run(
+    await db.query(`UPDATE users SET status = $1, token_version = token_version + 1, updated_at = NOW() WHERE id = $2`, [
       body.status,
-      nowIso,
       targetId,
-    );
+    ]);
     if (body.status !== 'ACTIVE') {
-      db.prepare(`UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(
-        nowIso,
+      await db.query(`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, [
         targetId,
-      );
+      ]);
     }
 
-    writeAudit(db, {
+    await writeAudit(db, {
       actorId: caller.id,
       actorEmail: caller.email,
       action: `Set user status to ${body.status}`,
@@ -160,16 +160,14 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/api/v1/devices') {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
-    const rows = db
-      .prepare(
-        `SELECT d.*, u.email AS user_email
-         FROM devices d JOIN users u ON d.user_id = u.id
-         ORDER BY d.registered_at DESC`,
-      )
-      .all();
+    const { rows } = await db.query(
+      `SELECT d.*, u.email AS user_email
+       FROM devices d JOIN users u ON d.user_id = u.id
+       ORDER BY d.registered_at DESC`,
+    );
 
     sendJson(
       res,
@@ -184,8 +182,8 @@ export async function handleAdminRoutes(req, res, ctx) {
           osVersion: d.os_version,
           isRevoked: Boolean(d.is_revoked),
           isBlocked: Boolean(d.is_blocked),
-          lastActiveAt: d.last_active_at,
-          registeredAt: d.registered_at,
+          lastActiveAt: d.last_active_at instanceof Date ? d.last_active_at.toISOString() : d.last_active_at,
+          registeredAt: d.registered_at instanceof Date ? d.registered_at.toISOString() : d.registered_at,
         })),
       },
       requestId,
@@ -195,26 +193,31 @@ export async function handleAdminRoutes(req, res, ctx) {
 
   const deviceMatch = pathname.match(/^\/api\/v1\/devices\/([a-zA-Z0-9_-]+)$/);
   if (method === 'PATCH' && deviceMatch) {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
     const deviceId = deviceMatch[1];
     const body = await readJsonBody(req, 4096);
-    const existing = db.prepare(`SELECT * FROM devices WHERE id = ?`).get(deviceId);
+    const { rows: existingRows } = await db.query(`SELECT * FROM devices WHERE id = $1`, [deviceId]);
+    const existing = existingRows[0];
     if (!existing) {
       throw new HttpError(404, 'Device not found', 'NOT_FOUND');
     }
 
-    const isRevoked = typeof body.isRevoked === 'boolean' ? (body.isRevoked ? 1 : 0) : existing.is_revoked;
-    const isBlocked = typeof body.isBlocked === 'boolean' ? (body.isBlocked ? 1 : 0) : existing.is_blocked;
+    const isRevoked = typeof body.isRevoked === 'boolean' ? body.isRevoked : existing.is_revoked;
+    const isBlocked = typeof body.isBlocked === 'boolean' ? body.isBlocked : existing.is_blocked;
 
-    db.prepare(`UPDATE devices SET is_revoked = ?, is_blocked = ? WHERE id = ?`).run(isRevoked, isBlocked, deviceId);
-    writeAudit(db, {
+    await db.query(`UPDATE devices SET is_revoked = $1, is_blocked = $2 WHERE id = $3`, [
+      isRevoked,
+      isBlocked,
+      deviceId,
+    ]);
+    await writeAudit(db, {
       actorId: caller.id,
       actorEmail: caller.email,
       action: 'Updated device restrictions',
       target: deviceId,
-      detail: `revoked=${Boolean(isRevoked)}, blocked=${Boolean(isBlocked)}`,
+      detail: `revoked=${isRevoked}, blocked=${isBlocked}`,
       ip,
     });
     sendJson(res, 200, { success: true }, requestId);
@@ -222,15 +225,15 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'DELETE' && deviceMatch) {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
     const deviceId = deviceMatch[1];
-    const resDel = db.prepare(`DELETE FROM devices WHERE id = ?`).run(deviceId);
-    if (resDel.changes === 0) {
+    const resDel = await db.query(`DELETE FROM devices WHERE id = $1`, [deviceId]);
+    if (resDel.rowCount === 0) {
       throw new HttpError(404, 'Device not found', 'NOT_FOUND');
     }
-    writeAudit(db, {
+    await writeAudit(db, {
       actorId: caller.id,
       actorEmail: caller.email,
       action: 'Reset device binding',
@@ -242,10 +245,10 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/api/v1/audit') {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
-    const rows = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`).all();
+    const { rows } = await db.query(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`);
     sendJson(
       res,
       200,
@@ -257,7 +260,7 @@ export async function handleAdminRoutes(req, res, ctx) {
           action: r.action,
           target: r.target,
           detail: r.detail,
-          createdAt: r.created_at,
+          createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
         })),
       },
       requestId,
@@ -266,8 +269,9 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'GET' && pathname === '/api/v1/settings') {
-    authenticateRequest(req, db, config);
-    const row = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get();
+    await authenticateRequest(req, db, config);
+    const { rows } = await db.query(`SELECT * FROM app_settings WHERE id = 1`);
+    const row = rows[0];
     sendJson(
       res,
       200,
@@ -287,11 +291,12 @@ export async function handleAdminRoutes(req, res, ctx) {
   }
 
   if (method === 'PATCH' && pathname === '/api/v1/settings') {
-    const caller = authenticateRequest(req, db, config);
+    const caller = await authenticateRequest(req, db, config);
     requireRole(caller, ['SUPER_ADMIN', 'ADMIN']);
 
     const body = await readJsonBody(req, 8192);
-    const current = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get();
+    const { rows } = await db.query(`SELECT * FROM app_settings WHERE id = 1`);
+    const current = rows[0];
 
     if (
       (typeof body.singleDeviceEnforcement === 'boolean' || typeof body.offlineCacheEnabled === 'boolean') &&
@@ -318,24 +323,21 @@ export async function handleAdminRoutes(req, res, ctx) {
     const singleDevice =
       typeof body.singleDeviceEnforcement === 'boolean'
         ? body.singleDeviceEnforcement
-          ? 1
-          : 0
         : current.single_device_enforcement;
     const offlineCache =
       typeof body.offlineCacheEnabled === 'boolean'
         ? body.offlineCacheEnabled
-          ? 1
-          : 0
         : current.offline_cache_enabled;
 
-    db.prepare(
+    await db.query(
       `UPDATE app_settings
-       SET passing_score_percent = ?, default_mock_count = ?, seconds_per_question = ?,
-           default_language = ?, single_device_enforcement = ?, offline_cache_enabled = ?, updated_at = ?
+       SET passing_score_percent = $1, default_mock_count = $2, seconds_per_question = $3,
+           default_language = $4, single_device_enforcement = $5, offline_cache_enabled = $6, updated_at = NOW()
        WHERE id = 1`,
-    ).run(passingScore, defaultMockCount, secondsPerQuestion, defaultLanguage, singleDevice, offlineCache, new Date().toISOString());
+      [passingScore, defaultMockCount, secondsPerQuestion, defaultLanguage, singleDevice, offlineCache],
+    );
 
-    writeAudit(db, {
+    await writeAudit(db, {
       actorId: caller.id,
       actorEmail: caller.email,
       action: 'Updated application settings',
