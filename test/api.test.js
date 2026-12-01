@@ -337,6 +337,16 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
         JWT_REFRESH_PEPPER: 'short',
       }),
     );
+    const prodConfig = loadConfig({
+      NODE_ENV: 'production',
+      HOST: '',
+      DATABASE_URL: 'postgresql://postgres.ref:pass@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres',
+      DATABASE_SSL: '',
+      JWT_ACCESS_SECRET: 'a'.repeat(64),
+      JWT_REFRESH_PEPPER: 'b'.repeat(64),
+    });
+    assert.equal(prodConfig.host, '0.0.0.0');
+    assert.deepEqual(prodConfig.databaseSsl, { rejectUnauthorized: true });
   });
 
   it('enforces RBAC, incremental keyset sync, study conflict resolution, and idempotent attempts', async () => {

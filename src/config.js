@@ -38,13 +38,15 @@ export function loadConfig(overrides = {}) {
     .map((o) => o.trim())
     .filter(Boolean);
 
-  const useSsl = String(env.DATABASE_SSL || '').toLowerCase() === 'true';
+  const sslEnv = String(env.DATABASE_SSL ?? '').trim().toLowerCase();
+  const isSslUrl = /sslmode=require|\.supabase\.(co|com)\b/i.test(databaseUrl);
+  const useSsl = sslEnv ? sslEnv === 'true' : isSslUrl;
   const rejectUnauthorized = String(env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? 'true').toLowerCase() !== 'false';
 
   return {
     nodeEnv,
     isProd,
-    host: env.HOST || '127.0.0.1',
+    host: env.HOST || (isProd || env.RENDER ? '0.0.0.0' : '127.0.0.1'),
     port: parsePositiveInt(env.PORT, 8443),
     databaseUrl,
     databaseSsl: useSsl ? { rejectUnauthorized } : false,
