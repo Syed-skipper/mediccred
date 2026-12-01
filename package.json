@@ -1,0 +1,16 @@
+{
+  "name": "mediaccred-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hardened zero-dependency Node.js backend for Medical Accreditation",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js",
+    "create-admin": "node scripts/create-super-admin.js"
+  }
+}
