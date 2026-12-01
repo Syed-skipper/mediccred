@@ -107,10 +107,12 @@ export async function readJsonBody(req, maxBytes = 65_536) {
 }
 
 export function sendJson(res, status, data, requestId = crypto.randomUUID()) {
+  const payload = JSON.stringify(data);
   if (!res.headersSent) {
     res.statusCode = status;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Length', String(Buffer.byteLength(payload, 'utf8')));
     res.setHeader('X-Request-Id', requestId);
   }
-  res.end(JSON.stringify(data));
+  res.end(payload);
 }

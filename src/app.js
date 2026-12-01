@@ -83,9 +83,10 @@ export function createApp(config, customDb = null) {
   }
 
   const server = http.createServer(handleRequest);
-  server.requestTimeout = 15_000;
-  server.headersTimeout = 10_000;
-  server.keepAliveTimeout = 5_000;
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+  // Exceed OkHttp's idle timeout margin to prevent unexpected EOF on keep-alive reuse
+  server.keepAliveTimeout = 65_000;
 
   return { server, db, handleRequest };
 }
