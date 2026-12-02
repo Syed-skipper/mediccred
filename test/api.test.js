@@ -330,6 +330,13 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('x-frame-options'), 'DENY');
     assert.equal(res.headers.get('cache-control'), 'no-store');
+
+    const rootRes = await api('/');
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.data?.status, 'ok');
+
+    const headRes = await api('/health', { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
   });
 
   it('rejects production startup without DATABASE_URL or strong secrets', () => {
@@ -359,6 +366,14 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
     });
     assert.equal(prodConfig.host, '0.0.0.0');
     assert.deepEqual(prodConfig.databaseSsl, { rejectUnauthorized: true });
+
+    const renderLoopbackConfig = loadConfig({
+      NODE_ENV: 'development',
+      RENDER: 'true',
+      HOST: '127.0.0.1',
+      DATABASE_URL: 'postgres://localhost/test',
+    });
+    assert.equal(renderLoopbackConfig.host, '0.0.0.0');
   });
 
   it('enforces RBAC, signed sync packages, study LWW conflict resolution, and idempotent attempts', async () => {

@@ -43,10 +43,14 @@ export function loadConfig(overrides = {}) {
   const useSsl = sslEnv ? sslEnv === 'true' : isSslUrl;
   const rejectUnauthorized = String(env.DATABASE_SSL_REJECT_UNAUTHORIZED ?? 'true').toLowerCase() !== 'false';
 
+  const rawHost = String(env.HOST || '').trim();
+  const isLoopback = rawHost === '127.0.0.1' || rawHost === 'localhost' || rawHost === '::1';
+  const host = rawHost && !(env.RENDER && isLoopback) ? rawHost : isProd || env.RENDER ? '0.0.0.0' : '127.0.0.1';
+
   return {
     nodeEnv,
     isProd,
-    host: env.HOST || (isProd || env.RENDER ? '0.0.0.0' : '127.0.0.1'),
+    host,
     port: parsePositiveInt(env.PORT, 8443),
     databaseUrl,
     databaseSsl: useSsl ? { rejectUnauthorized } : false,

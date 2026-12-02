@@ -46,7 +46,12 @@ export function createApp(config, customDb = null) {
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/health') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/health' || pathname === '/')) {
+      if (req.method === 'HEAD') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
       sendJson(res, 200, { status: 'ok', time: new Date().toISOString() }, requestId);
       return;
     }
