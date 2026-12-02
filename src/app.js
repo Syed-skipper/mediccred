@@ -74,7 +74,9 @@ export function createApp(config, customDb = null) {
       }
     } catch (err) {
       if (err instanceof HttpError) {
-        sendJson(res, err.status, { error: err.message, code: err.code, requestId }, requestId);
+        const body = { error: err.message, code: err.code, requestId };
+        if (err.details !== undefined) body.details = err.details;
+        sendJson(res, err.status, body, requestId);
         return;
       }
       console.error(`[${requestId}] Unhandled error:`, err);

@@ -2,14 +2,20 @@ import { writeAudit } from '../db/pool.js';
 import { authenticateRequest } from '../middleware/auth.js';
 import { HttpError, readJsonBody, sendJson } from '../middleware/security.js';
 import {
+  decryptMfaSecret,
+  encryptMfaSecret,
   generateId,
   generateRandomToken,
+  generateTotpSecretBase32,
   hashPassword,
   hashRefreshToken,
+  validatePasswordStrength,
   verifyPassword,
+  verifyTotpCode,
 } from '../security/crypto.js';
-import { signAccessToken } from '../security/jwt.js';
+import { signAccessToken, verifyAccessToken } from '../security/jwt.js';
 import { cleanString, isValidEmail } from '../security/sanitize.js';
+import { issueSignedOfflineAuthorization } from '../security/signing.js';
 
 let dummyHashPromise = null;
 function getDummyHash() {
@@ -26,6 +32,8 @@ function formatUser(u) {
     displayName: u.display_name,
     role: u.role,
     status: u.status,
+    mustChangePassword: Boolean(u.must_change_password),
+    mfaEnabled: Boolean(u.mfa_enabled),
   };
 }
 
@@ -48,6 +56,54 @@ async function issueTokens(db, user, deviceId, familyId, config) {
   return { accessToken, refreshToken: rawRefresh, expiresIn: config.accessTtlSeconds };
 }
 
+async function checkAndBindClientDevice(db, user, body, req, settings) {
+  const deviceId = cleanString(body.deviceId || req.headers['x-device-id'] || '', 128);
+  const deviceLabel = cleanString(body.deviceLabel || 'Mobile Device', 120);
+  const deviceModel = cleanString(body.deviceModel || '', 120) || null;
+  const osVersion = cleanString(body.osVersion || '', 120) || null;
+  const publicKeySpki = cleanString(body.publicKeySpkiBase64 || '', 512) || null;
+
+  if (user.role === 'CLIENT' && settings?.single_device_enforcement && deviceId) {
+    const { rows: existing } = await db.query(`SELECT * FROM devices WHERE user_id = $1`, [user.id]);
+    const thisDev = existing.find((d) => d.id === deviceId);
+    if (thisDev) {
+      if (thisDev.is_blocked) {
+        throw new HttpError(403, 'This device has been blocked by an administrator.', 'DEVICE_BLOCKED');
+      }
+      if (thisDev.is_revoked) {
+        throw new HttpError(403, 'This device binding has been revoked.', 'DEVICE_REVOKED');
+      }
+      await db.query(
+        `UPDATE devices SET last_active_at = NOW(), device_label = $1, public_key_spki = COALESCE($2, public_key_spki) WHERE id = $3`,
+        [deviceLabel, publicKeySpki, deviceId],
+      );
+    } else {
+      const otherActive = existing.find((d) => !d.is_revoked);
+      if (otherActive) {
+        throw new HttpError(
+          403,
+          'This account is already bound to another device. Ask an administrator to reset your device.',
+          'DEVICE_LIMIT_REACHED',
+          {
+            deviceLabel: otherActive.device_label,
+            deviceModel: otherActive.device_model,
+            registeredAt:
+              otherActive.registered_at instanceof Date
+                ? otherActive.registered_at.toISOString()
+                : otherActive.registered_at,
+          },
+        );
+      }
+      await db.query(
+        `INSERT INTO devices (id, user_id, device_label, device_model, os_version, public_key_spki, last_active_at, registered_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
+        [deviceId, user.id, deviceLabel, deviceModel, osVersion, publicKeySpki],
+      );
+    }
+  }
+  return deviceId;
+}
+
 export async function handleAuthRoutes(req, res, ctx) {
   const { method, pathname, db, config, ip, checkLimit, requestId } = ctx;
 
@@ -61,10 +117,7 @@ export async function handleAuthRoutes(req, res, ctx) {
     const body = await readJsonBody(req, 16_384);
     const email = cleanString(body.email, 254).toLowerCase();
     const password = typeof body.password === 'string' ? body.password : '';
-    const deviceId = cleanString(body.deviceId || req.headers['x-device-id'] || '', 128);
-    const deviceLabel = cleanString(body.deviceLabel || 'Mobile Device', 120);
-    const deviceModel = cleanString(body.deviceModel || '', 120) || null;
-    const osVersion = cleanString(body.osVersion || '', 120) || null;
+    const mfaCode = cleanString(body.mfaCode || '', 12);
 
     if (!isValidEmail(email) || !password || password.length > 128) {
       throw new HttpError(400, 'Valid email and password are required.', 'INVALID_INPUT');
@@ -105,39 +158,26 @@ export async function handleAuthRoutes(req, res, ctx) {
       throw new HttpError(403, `This account is ${user.status.toLowerCase()}.`, 'ACCOUNT_INACTIVE');
     }
 
-    const { rows: settingsRows } = await db.query(`SELECT single_device_enforcement FROM app_settings WHERE id = 1`);
-    const settings = settingsRows[0];
-
-    if (user.role === 'CLIENT' && settings?.single_device_enforcement && deviceId) {
-      const { rows: existing } = await db.query(`SELECT * FROM devices WHERE user_id = $1`, [user.id]);
-      const thisDev = existing.find((d) => d.id === deviceId);
-      if (thisDev) {
-        if (thisDev.is_blocked) {
-          throw new HttpError(403, 'This device has been blocked by an administrator.', 'DEVICE_BLOCKED');
-        }
-        if (thisDev.is_revoked) {
-          throw new HttpError(403, 'This device binding has been revoked.', 'DEVICE_REVOKED');
-        }
-        await db.query(`UPDATE devices SET last_active_at = NOW(), device_label = $1 WHERE id = $2`, [
-          deviceLabel,
-          deviceId,
-        ]);
-      } else {
-        const otherActive = existing.find((d) => !d.is_revoked);
-        if (otherActive) {
-          throw new HttpError(
-            403,
-            'This account is already bound to another device. Ask an administrator to reset your device.',
-            'DEVICE_LIMIT_REACHED',
-          );
-        }
-        await db.query(
-          `INSERT INTO devices (id, user_id, device_label, device_model, os_version, last_active_at, registered_at)
-           VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
-          [deviceId, user.id, deviceLabel, deviceModel, osVersion],
+    if (user.mfa_enabled && user.mfa_secret_enc) {
+      if (!mfaCode) {
+        const mfaChallengeToken = signAccessToken(
+          { sub: user.id, purpose: 'mfa_challenge', tv: user.token_version },
+          config.accessSecret,
+          300,
         );
+        sendJson(res, 200, { mfaRequired: true, mfaChallengeToken }, requestId);
+        return true;
+      }
+      const secret = decryptMfaSecret(user.mfa_secret_enc, config.accessSecret);
+      if (!secret || !verifyTotpCode(secret, mfaCode)) {
+        throw new HttpError(401, 'Invalid MFA verification code.', 'INVALID_MFA_CODE');
       }
     }
+
+    const { rows: settingsRows } = await db.query(`SELECT * FROM app_settings WHERE id = 1`);
+    const settings = settingsRows[0];
+
+    const deviceId = await checkAndBindClientDevice(db, user, body, req, settings);
 
     await db.query(
       `UPDATE users SET failed_login_count = 0, locked_until = NULL, last_login_at = NOW(), updated_at = NOW() WHERE id = $1`,
@@ -146,6 +186,8 @@ export async function handleAuthRoutes(req, res, ctx) {
 
     const familyId = generateId('fam');
     const tokens = await issueTokens(db, user, deviceId, familyId, config);
+    const offlineTtlDays = Number(settings?.offline_auth_ttl_days ?? 7);
+    const offlineAuthorization = await issueSignedOfflineAuthorization(db, user, deviceId, offlineTtlDays);
 
     await writeAudit(db, {
       actorId: user.id,
@@ -154,7 +196,205 @@ export async function handleAuthRoutes(req, res, ctx) {
       target: deviceId || null,
       ip,
     });
-    sendJson(res, 200, { user: formatUser(user), ...tokens }, requestId);
+    sendJson(
+      res,
+      200,
+      { mfaRequired: false, user: formatUser(user), ...tokens, offlineAuthorization },
+      requestId,
+    );
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/mfa/verify-login') {
+    const rate = checkLimit(`mfa:${ip}`, 15);
+    if (!rate.allowed) {
+      throw new HttpError(429, 'Too many MFA verification attempts.', 'RATE_LIMITED');
+    }
+    const body = await readJsonBody(req, 16_384);
+    const challengeToken = cleanString(body.mfaChallengeToken || '', 2048);
+    const code = cleanString(body.code || '', 12);
+    const claims = verifyAccessToken(challengeToken, config.accessSecret);
+    if (!claims || claims.purpose !== 'mfa_challenge') {
+      throw new HttpError(401, 'Invalid or expired MFA challenge.', 'INVALID_MFA_CHALLENGE');
+    }
+
+    const { rows: userRows } = await db.query(`SELECT * FROM users WHERE id = $1`, [claims.sub]);
+    const user = userRows[0];
+    if (!user || user.status !== 'ACTIVE' || claims.tv !== user.token_version) {
+      throw new HttpError(401, 'Session unavailable.', 'UNAUTHORIZED');
+    }
+    const secret = decryptMfaSecret(user.mfa_secret_enc, config.accessSecret);
+    if (!secret || !verifyTotpCode(secret, code)) {
+      throw new HttpError(401, 'Invalid MFA verification code.', 'INVALID_MFA_CODE');
+    }
+
+    const { rows: settingsRows } = await db.query(`SELECT * FROM app_settings WHERE id = 1`);
+    const settings = settingsRows[0];
+    const deviceId = await checkAndBindClientDevice(db, user, body, req, settings);
+
+    await db.query(
+      `UPDATE users SET failed_login_count = 0, locked_until = NULL, last_login_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      [user.id],
+    );
+    const familyId = generateId('fam');
+    const tokens = await issueTokens(db, user, deviceId, familyId, config);
+    const offlineTtlDays = Number(settings?.offline_auth_ttl_days ?? 7);
+    const offlineAuthorization = await issueSignedOfflineAuthorization(db, user, deviceId, offlineTtlDays);
+
+    await writeAudit(db, {
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'User signed in with MFA',
+      target: deviceId || null,
+      ip,
+    });
+    sendJson(
+      res,
+      200,
+      { mfaRequired: false, user: formatUser(user), ...tokens, offlineAuthorization },
+      requestId,
+    );
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/mfa/setup') {
+    const authUser = await authenticateRequest(req, db, config);
+    const secretBase32 = generateTotpSecretBase32();
+    const encrypted = encryptMfaSecret(secretBase32, config.accessSecret);
+    await db.query(`UPDATE users SET mfa_secret_enc = $1, updated_at = NOW() WHERE id = $2`, [
+      encrypted,
+      authUser.id,
+    ]);
+    const issuer = encodeURIComponent('MedAccred');
+    const account = encodeURIComponent(authUser.email);
+    const otpauthUri = `otpauth://totp/${issuer}:${account}?secret=${secretBase32}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+    sendJson(res, 200, { secretBase32, otpauthUri }, requestId);
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/mfa/enable') {
+    const authUser = await authenticateRequest(req, db, config);
+    const body = await readJsonBody(req, 4096);
+    const code = cleanString(body.code || '', 12);
+    const { rows } = await db.query(`SELECT mfa_secret_enc FROM users WHERE id = $1`, [authUser.id]);
+    const enc = rows[0]?.mfa_secret_enc;
+    if (!enc) {
+      throw new HttpError(400, 'Run MFA setup first.', 'MFA_NOT_INITIALIZED');
+    }
+    const secret = decryptMfaSecret(enc, config.accessSecret);
+    if (!secret || !verifyTotpCode(secret, code)) {
+      throw new HttpError(400, 'Invalid 6-digit authenticator code.', 'INVALID_MFA_CODE');
+    }
+    await db.query(`UPDATE users SET mfa_enabled = TRUE, updated_at = NOW() WHERE id = $1`, [authUser.id]);
+    await writeAudit(db, {
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'Enabled TOTP MFA',
+      ip,
+    });
+    sendJson(res, 200, { mfaEnabled: true }, requestId);
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/mfa/disable') {
+    const authUser = await authenticateRequest(req, db, config);
+    const body = await readJsonBody(req, 4096);
+    const password = typeof body.password === 'string' ? body.password : '';
+    const { rows } = await db.query(`SELECT password_hash FROM users WHERE id = $1`, [authUser.id]);
+    if (!rows[0] || !(await verifyPassword(password, rows[0].password_hash))) {
+      throw new HttpError(401, 'Current password is invalid.', 'INVALID_CREDENTIALS');
+    }
+    await db.query(
+      `UPDATE users SET mfa_enabled = FALSE, mfa_secret_enc = NULL, updated_at = NOW() WHERE id = $1`,
+      [authUser.id],
+    );
+    await writeAudit(db, {
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'Disabled TOTP MFA',
+      ip,
+    });
+    sendJson(res, 200, { mfaEnabled: false }, requestId);
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/change-password') {
+    const authUser = await authenticateRequest(req, db, config);
+    const body = await readJsonBody(req, 8192);
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    const { rows } = await db.query(`SELECT * FROM users WHERE id = $1`, [authUser.id]);
+    const user = rows[0];
+    if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
+      throw new HttpError(401, 'Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      throw new HttpError(400, pwErr, 'WEAK_PASSWORD');
+    }
+    if (currentPassword === newPassword) {
+      throw new HttpError(400, 'New password must be different from current password.', 'INVALID_INPUT');
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    await db.query(
+      `UPDATE users SET password_hash = $1, must_change_password = FALSE, updated_at = NOW() WHERE id = $2`,
+      [nextHash, user.id],
+    );
+    await writeAudit(db, {
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'Changed account password',
+      ip,
+    });
+    sendJson(res, 200, { success: true, mustChangePassword: false }, requestId);
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/device-replacement-request') {
+    const rate = checkLimit(`devreplace:${ip}`, 10);
+    if (!rate.allowed) {
+      throw new HttpError(429, 'Too many requests.', 'RATE_LIMITED');
+    }
+    const body = await readJsonBody(req, 16_384);
+    const email = cleanString(body.email, 254).toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+    const newDeviceId = cleanString(body.deviceId || '', 128);
+    const newPublicKeySpki = cleanString(body.publicKeySpkiBase64 || '', 512) || null;
+    const deviceLabel = cleanString(body.deviceLabel || 'Replacement Device', 120);
+    const deviceModel = cleanString(body.deviceModel || '', 120) || null;
+    const osVersion = cleanString(body.osVersion || '', 120) || null;
+    const reason = cleanString(body.reason || 'Requested device replacement', 300);
+
+    if (!isValidEmail(email) || !password || !newDeviceId) {
+      throw new HttpError(400, 'Email, password, and new deviceId are required.', 'INVALID_INPUT');
+    }
+    const { rows: userRows } = await db.query(`SELECT * FROM users WHERE email = $1`, [email]);
+    const user = userRows[0];
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
+      throw new HttpError(401, 'Invalid credentials.', 'INVALID_CREDENTIALS');
+    }
+    if (user.status !== 'ACTIVE') {
+      throw new HttpError(403, `Account is ${user.status.toLowerCase()}.`, 'ACCOUNT_INACTIVE');
+    }
+
+    const reqId = generateId('drr');
+    await db.query(
+      `INSERT INTO device_replacement_requests
+       (id, user_id, new_device_id, new_public_key_spki, device_label, device_model, os_version, reason, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')`,
+      [reqId, user.id, newDeviceId, newPublicKeySpki, deviceLabel, deviceModel, osVersion, reason],
+    );
+    await writeAudit(db, {
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'Submitted device replacement request',
+      target: newDeviceId,
+      detail: reason,
+      ip,
+    });
+    sendJson(res, 201, { requestId: reqId, status: 'PENDING' }, requestId);
     return true;
   }
 
@@ -204,9 +444,13 @@ export async function handleAuthRoutes(req, res, ctx) {
     }
 
     await db.query(`UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1`, [record.id]);
-    const tokens = await issueTokens(db, user, deviceId || record.device_id, record.family_id, config);
+    const activeDeviceId = deviceId || record.device_id;
+    const tokens = await issueTokens(db, user, activeDeviceId, record.family_id, config);
+    const { rows: settingsRows } = await db.query(`SELECT offline_auth_ttl_days FROM app_settings WHERE id = 1`);
+    const offlineTtlDays = Number(settingsRows[0]?.offline_auth_ttl_days ?? 7);
+    const offlineAuthorization = await issueSignedOfflineAuthorization(db, user, activeDeviceId, offlineTtlDays);
 
-    sendJson(res, 200, { user: formatUser(user), ...tokens }, requestId);
+    sendJson(res, 200, { user: formatUser(user), ...tokens, offlineAuthorization }, requestId);
     return true;
   }
 
@@ -252,6 +496,14 @@ export async function handleAuthRoutes(req, res, ctx) {
       dev = rows[0] || null;
     }
 
+    const { rows: fullRows } = await db.query(
+      `SELECT must_change_password, mfa_enabled FROM users WHERE id = $1`,
+      [authUser.id],
+    );
+    const { rows: settingsRows } = await db.query(`SELECT offline_auth_ttl_days FROM app_settings WHERE id = 1`);
+    const offlineTtlDays = Number(settingsRows[0]?.offline_auth_ttl_days ?? 7);
+    const offlineAuthorization = await issueSignedOfflineAuthorization(db, authUser, deviceId, offlineTtlDays);
+
     sendJson(
       res,
       200,
@@ -262,6 +514,8 @@ export async function handleAuthRoutes(req, res, ctx) {
           displayName: authUser.displayName,
           role: authUser.role,
           status: authUser.status,
+          mustChangePassword: Boolean(fullRows[0]?.must_change_password),
+          mfaEnabled: Boolean(fullRows[0]?.mfa_enabled),
         },
         device: dev
           ? {
@@ -276,6 +530,7 @@ export async function handleAuthRoutes(req, res, ctx) {
               registeredAt: dev.registered_at,
             }
           : null,
+        offlineAuthorization,
       },
       requestId,
     );
@@ -326,6 +581,28 @@ export async function handleAuthRoutes(req, res, ctx) {
       ip,
     });
     sendJson(res, 200, { success: true }, requestId);
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/api/v1/auth/device-register') {
+    const authUser = await authenticateRequest(req, db, config);
+    const body = await readJsonBody(req, 16_384);
+    const { rows: settingsRows } = await db.query(`SELECT * FROM app_settings WHERE id = 1`);
+    const settings = settingsRows[0];
+    const deviceId = await checkAndBindClientDevice(db, authUser, body, req, settings);
+    if (!deviceId) {
+      throw new HttpError(400, 'deviceId is required', 'INVALID_INPUT');
+    }
+    const offlineTtlDays = Number(settings?.offline_auth_ttl_days ?? 7);
+    const offlineAuthorization = await issueSignedOfflineAuthorization(db, authUser, deviceId, offlineTtlDays);
+    await writeAudit(db, {
+      actorId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'Registered device',
+      target: deviceId,
+      ip,
+    });
+    sendJson(res, 200, { success: true, deviceId, offlineAuthorization }, requestId);
     return true;
   }
 

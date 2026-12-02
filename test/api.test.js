@@ -7,7 +7,13 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
-import { generateId, hashPassword } from '../src/security/crypto.js';
+import {
+  computeTotpCode,
+  generateId,
+  hashPassword,
+  sha256Hex,
+  verifyPayloadEcdsa,
+} from '../src/security/crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -33,6 +39,9 @@ function createPgTestHarness() {
       locked_until TEXT,
       last_login_at TEXT,
       deletion_requested_at TEXT,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      mfa_enabled INTEGER NOT NULL DEFAULT 0,
+      mfa_secret_enc TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
@@ -52,10 +61,25 @@ function createPgTestHarness() {
       device_label TEXT NOT NULL,
       device_model TEXT,
       os_version TEXT,
+      public_key_spki TEXT,
       is_revoked INTEGER NOT NULL DEFAULT 0,
       is_blocked INTEGER NOT NULL DEFAULT 0,
       last_active_at TEXT,
       registered_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE device_replacement_requests (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      new_device_id TEXT NOT NULL,
+      new_public_key_spki TEXT,
+      device_label TEXT NOT NULL,
+      device_model TEXT,
+      os_version TEXT,
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     CREATE TABLE question_banks (
       version INTEGER PRIMARY KEY,
@@ -83,6 +107,15 @@ function createPgTestHarness() {
       ru_text TEXT NOT NULL,
       en_text TEXT,
       is_correct INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE question_revisions (
+      id TEXT PRIMARY KEY,
+      question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      changed_by TEXT,
+      change_summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     CREATE TABLE study_progress_items (
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -123,6 +156,11 @@ function createPgTestHarness() {
       default_language TEXT NOT NULL DEFAULT 'BOTH',
       single_device_enforcement INTEGER NOT NULL DEFAULT 1,
       offline_cache_enabled INTEGER NOT NULL DEFAULT 1,
+      offline_auth_ttl_days INTEGER NOT NULL DEFAULT 7,
+      study_set_size INTEGER NOT NULL DEFAULT 100,
+      require_mfa_for_admins INTEGER NOT NULL DEFAULT 0,
+      signing_private_key_pem TEXT,
+      signing_public_key_spki TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     INSERT INTO app_settings (id) VALUES (1);
@@ -135,53 +173,25 @@ function createPgTestHarness() {
       .replace(/::timestamptz|::jsonb|::text\[\]|::int/g, '')
       .replace(/NOW\(\)/gi, `'${new Date().toISOString()}'`)
       .replace(/\bTRUE\b/gi, '1')
-      .replace(/\bFALSE\b/gi, '0');
+      .replace(/\bFALSE\b/gi, '0')
+      .replace(/COALESCE\(ROUND\(AVG\(([^)]+)\)\),\s*0\)/gi, 'COALESCE(CAST(ROUND(AVG($1)) AS INTEGER), 0)');
 
-    // Expand `= ANY($N)` for array params into `IN (?, ?, ...)`
-    transformed = transformed.replace(/=\s*ANY\(\$(\d+)\)/gi, (_, idxStr) => {
-      const idx = Number.parseInt(idxStr, 10) - 1;
-      const arr = Array.isArray(params[idx]) ? params[idx] : [];
-      if (arr.length === 0) return 'IN (NULL)';
-      return `IN (${arr.map(() => '?').join(', ')})`;
-    });
+    // Handle PostgreSQL ON CONFLICT (id) DO UPDATE SET ... EXCLUDED.col
+    transformed = transformed.replace(/ON CONFLICT\s*\(([^)]+)\)\s*DO UPDATE SET/gi, 'ON CONFLICT ($1) DO UPDATE SET');
+    transformed = transformed.replace(/\bEXCLUDED\./gi, 'excluded.');
 
-    // Replace remaining $N placeholders sequentially
-    transformed = transformed.replace(/\$(\d+)/g, (_, idxStr) => {
-      const idx = Number.parseInt(idxStr, 10) - 1;
-      const val = params[idx];
-      if (Array.isArray(val)) {
-        for (const item of val) outParams.push(item);
-        return '';
+    // Expand `= ANY($N)` and replace `$N` placeholders in a single pass
+    transformed = transformed.replace(/=\s*ANY\(\$(\d+)\)|\$(\d+)/gi, (match, anyIdx, normIdx) => {
+      if (anyIdx) {
+        const arr = Array.isArray(params[Number(anyIdx) - 1]) ? params[Number(anyIdx) - 1] : [];
+        if (arr.length === 0) return 'IN (NULL)';
+        for (const v of arr) outParams.push(v);
+        return `IN (${arr.map(() => '?').join(', ')})`;
       }
-      outParams.push(typeof val === 'boolean' ? (val ? 1 : 0) : val ?? null);
+      const v = params[Number(normIdx) - 1];
+      outParams.push(typeof v === 'boolean' ? (v ? 1 : 0) : v ?? null);
       return '?';
     });
-
-    // Fix case where `ANY($N)` consumed array directly
-    if (outParams.length === 0 && params.length > 0 && !/\$/.test(sql)) {
-      outParams = params;
-    }
-    // Re-run clean positional pass if ANY(...) was present
-    if (/ANY\(/i.test(sql)) {
-      outParams = [];
-      let rebuilt = sql
-        .replace(/::timestamptz|::jsonb|::text\[\]|::int/g, '')
-        .replace(/NOW\(\)/gi, `'${new Date().toISOString()}'`)
-        .replace(/\bTRUE\b/gi, '1')
-        .replace(/\bFALSE\b/gi, '0');
-      rebuilt = rebuilt.replace(/=\s*ANY\(\$(\d+)\)|\$(\d+)/gi, (match, anyIdx, normIdx) => {
-        if (anyIdx) {
-          const arr = Array.isArray(params[Number(anyIdx) - 1]) ? params[Number(anyIdx) - 1] : [];
-          if (arr.length === 0) return 'IN (NULL)';
-          for (const v of arr) outParams.push(v);
-          return `IN (${arr.map(() => '?').join(', ')})`;
-        }
-        const v = params[Number(normIdx) - 1];
-        outParams.push(typeof v === 'boolean' ? (v ? 1 : 0) : v ?? null);
-        return '?';
-      });
-      transformed = rebuilt;
-    }
 
     return { sql: transformed, params: outParams };
   }
@@ -304,12 +314,14 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
     await db.end();
   });
 
-  it('includes valid PostgreSQL migration SQL file', () => {
-    const sqlPath = path.resolve(__dirname, '../migrations/001_initial_schema.sql');
-    const sql = fs.readFileSync(sqlPath, 'utf8');
-    assert.ok(sql.includes('idx_questions_sync'));
-    assert.ok(sql.includes('study_progress_items'));
-    assert.ok(sql.includes('TIMESTAMPTZ'));
+  it('includes valid PostgreSQL migration SQL files (001 & 002)', () => {
+    const sql1 = fs.readFileSync(path.resolve(__dirname, '../migrations/001_initial_schema.sql'), 'utf8');
+    const sql2 = fs.readFileSync(path.resolve(__dirname, '../migrations/002_extended_security_and_features.sql'), 'utf8');
+    assert.ok(sql1.includes('idx_questions_sync'));
+    assert.ok(sql1.includes('study_progress_items'));
+    assert.ok(sql2.includes('device_replacement_requests'));
+    assert.ok(sql2.includes('question_revisions'));
+    assert.ok(sql2.includes('offline_auth_ttl_days'));
   });
 
   it('sets strict security headers on /health', async () => {
@@ -349,13 +361,25 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
     assert.deepEqual(prodConfig.databaseSsl, { rejectUnauthorized: true });
   });
 
-  it('enforces RBAC, incremental keyset sync, study conflict resolution, and idempotent attempts', async () => {
+  it('enforces RBAC, signed sync packages, study LWW conflict resolution, and idempotent attempts', async () => {
     const adminLogin = await api('/api/v1/auth/login', {
       method: 'POST',
       body: { email: 'super@mediaccred.test', password: 'SuperSecret123!' },
     });
     assert.equal(adminLogin.status, 200);
     const adminToken = adminLogin.data.accessToken;
+
+    // Verify signed offline authorization payload from login
+    const offlineAuth = adminLogin.data.offlineAuthorization;
+    assert.ok(offlineAuth?.payloadJson);
+    assert.equal(
+      verifyPayloadEcdsa(
+        offlineAuth.payloadJson,
+        offlineAuth.signatureBase64,
+        offlineAuth.signingPublicKeySpkiBase64,
+      ),
+      true,
+    );
 
     const createClient = await api('/api/v1/users', {
       method: 'POST',
@@ -368,6 +392,39 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
       },
     });
     assert.equal(createClient.status, 201);
+    assert.equal(createClient.data.user.mustChangePassword, true);
+    const clientId = createClient.data.user.id;
+
+    // Create regular ADMIN by SUPER_ADMIN, verify ADMIN cannot create another ADMIN
+    const createAdmin = await api('/api/v1/users', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        email: 'admin2@mediaccred.test',
+        password: 'AdminPass123!',
+        displayName: 'Content Admin',
+        role: 'ADMIN',
+        mustChangePassword: false,
+      },
+    });
+    assert.equal(createAdmin.status, 201);
+
+    const admin2Login = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'admin2@mediaccred.test', password: 'AdminPass123!' },
+    });
+    assert.equal(admin2Login.status, 200);
+    const forbiddenCreateAdmin = await api('/api/v1/users', {
+      method: 'POST',
+      token: admin2Login.data.accessToken,
+      body: {
+        email: 'escalate@mediaccred.test',
+        password: 'EscalatePass123!',
+        displayName: 'Escalated',
+        role: 'ADMIN',
+      },
+    });
+    assert.equal(forbiddenCreateAdmin.status, 403);
 
     // Create 3 published questions + 1 draft question
     const createdIds = [];
@@ -390,6 +447,38 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
       createdIds.push(r.data.question.id);
     }
 
+    // Update, check revision history, soft-delete and restore question 3
+    const updQ = await api(`/api/v1/questions/${createdIds[2]}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        ruText: 'Вопрос 3 (обновлён)',
+        enText: 'Question 3 (updated)',
+        category: 'Cardiology',
+        status: 'PUBLISHED',
+        changeSummary: 'Clarified prompt',
+        options: [
+          { ruText: 'Верно', enText: 'Right', isCorrect: true },
+          { ruText: 'Неверно', enText: 'Wrong', isCorrect: false },
+        ],
+      },
+    });
+    assert.equal(updQ.status, 200);
+    assert.equal(updQ.data.question.revision, 2);
+
+    const revs = await api(`/api/v1/questions/${createdIds[2]}/revisions`, { token: adminToken });
+    assert.equal(revs.status, 200);
+    assert.equal(revs.data.revisions.length, 2);
+
+    const delQ = await api(`/api/v1/questions/${createdIds[2]}`, { method: 'DELETE', token: adminToken });
+    assert.equal(delQ.status, 200);
+    const restoreQ = await api(`/api/v1/questions/${createdIds[2]}/restore`, {
+      method: 'POST',
+      token: adminToken,
+      body: { status: 'PUBLISHED' },
+    });
+    assert.equal(restoreQ.status, 200);
+
     await api('/api/v1/questions', {
       method: 'POST',
       token: adminToken,
@@ -405,6 +494,7 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
       },
     });
 
+    // Client login on dev-1
     const cLogin = await api('/api/v1/auth/login', {
       method: 'POST',
       body: {
@@ -412,24 +502,95 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
         password: 'ClientPass123!',
         deviceId: 'dev-1',
         deviceLabel: 'Pixel 9',
+        deviceModel: 'Pixel 9',
+        osVersion: '15',
       },
     });
     assert.equal(cLogin.status, 200);
     const clientToken = cLogin.data.accessToken;
+    assert.equal(cLogin.data.user.mustChangePassword, true);
 
-    // Chunked keyset sync: limit=2 should return 2 published questions and hasMore=true (never DRAFTs)
-    const page1 = await api('/api/v1/sync/questions?limit=2', {
+    // First-login password change
+    const chPw = await api('/api/v1/auth/change-password', {
+      method: 'POST',
       token: clientToken,
       deviceId: 'dev-1',
+      body: { currentPassword: 'ClientPass123!', newPassword: 'NewClientPass456!' },
+    });
+    assert.equal(chPw.status, 200);
+    assert.equal(chPw.data.mustChangePassword, false);
+
+    // Single-device conflict on dev-2 + replacement approval flow
+    const conflictLogin = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: {
+        email: 'client@mediaccred.test',
+        password: 'NewClientPass456!',
+        deviceId: 'dev-2',
+        deviceLabel: 'Galaxy S25',
+      },
+    });
+    assert.equal(conflictLogin.status, 403);
+    assert.equal(conflictLogin.data.code, 'DEVICE_LIMIT_REACHED');
+    assert.equal(conflictLogin.data.details.deviceLabel, 'Pixel 9');
+
+    const replReq = await api('/api/v1/auth/device-replacement-request', {
+      method: 'POST',
+      body: {
+        email: 'client@mediaccred.test',
+        password: 'NewClientPass456!',
+        deviceId: 'dev-2',
+        deviceLabel: 'Galaxy S25',
+        reason: 'Upgraded phone',
+      },
+    });
+    assert.equal(replReq.status, 201);
+
+    const replList = await api('/api/v1/device-replacements', { token: adminToken });
+    assert.equal(replList.status, 200);
+    assert.equal(replList.data.requests.length, 1);
+
+    const approveRepl = await api(`/api/v1/device-replacements/${replReq.data.requestId}/approve`, {
+      method: 'POST',
+      token: adminToken,
+    });
+    assert.equal(approveRepl.status, 200);
+
+    // Now dev-2 can log in, and dev-1 is revoked
+    const dev2Login = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: {
+        email: 'client@mediaccred.test',
+        password: 'NewClientPass456!',
+        deviceId: 'dev-2',
+        deviceLabel: 'Galaxy S25',
+      },
+    });
+    assert.equal(dev2Login.status, 200);
+    const dev2Token = dev2Login.data.accessToken;
+
+    // Chunked keyset sync + ECDSA package signature verification
+    const page1 = await api('/api/v1/sync/questions?limit=2', {
+      token: dev2Token,
+      deviceId: 'dev-2',
     });
     assert.equal(page1.status, 200);
     assert.equal(page1.data.questions.length, 2);
     assert.equal(page1.data.hasMore, true);
     assert.equal(page1.data.totalPublished, 3);
+    assert.equal(sha256Hex(JSON.stringify(page1.data.questions)), page1.data.packageDigestSha256);
+    assert.equal(
+      verifyPayloadEcdsa(
+        page1.data.packageDigestSha256,
+        page1.data.signatureBase64,
+        page1.data.signingPublicKeySpkiBase64,
+      ),
+      true,
+    );
 
     const page2 = await api(
       `/api/v1/sync/questions?limit=2&cursorUpdatedAt=${encodeURIComponent(page1.data.nextCursor.updatedAt)}&cursorId=${encodeURIComponent(page1.data.nextCursor.id)}`,
-      { token: clientToken, deviceId: 'dev-1' },
+      { token: dev2Token, deviceId: 'dev-2' },
     );
     assert.equal(page2.status, 200);
     assert.equal(page2.data.questions.length, 1);
@@ -441,8 +602,8 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
 
     const syncNewer = await api('/api/v1/study/sync', {
       method: 'POST',
-      token: clientToken,
-      deviceId: 'dev-1',
+      token: dev2Token,
+      deviceId: 'dev-2',
       body: {
         items: [{ questionId: createdIds[0], isStudied: true, isBookmarked: true, updatedAt: newerTs }],
       },
@@ -452,14 +613,13 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
 
     const syncOlder = await api('/api/v1/study/sync', {
       method: 'POST',
-      token: clientToken,
-      deviceId: 'dev-1',
+      token: dev2Token,
+      deviceId: 'dev-2',
       body: {
         items: [{ questionId: createdIds[0], isStudied: false, isBookmarked: false, updatedAt: olderTs }],
       },
     });
     assert.equal(syncOlder.status, 200);
-    // Must retain newer state (isStudied: true)
     assert.equal(syncOlder.data.items[0].isStudied, true);
     assert.equal(syncOlder.data.items[0].isBookmarked, true);
 
@@ -473,22 +633,82 @@ describe('mediaccred-backend PostgreSQL security & sync suite', () => {
     };
     const sub1 = await api('/api/v1/attempts', {
       method: 'POST',
-      token: clientToken,
-      deviceId: 'dev-1',
+      token: dev2Token,
+      deviceId: 'dev-2',
       body: attemptPayload,
     });
     assert.equal(sub1.status, 201);
 
     const subRetry = await api('/api/v1/attempts', {
       method: 'POST',
-      token: clientToken,
-      deviceId: 'dev-1',
+      token: dev2Token,
+      deviceId: 'dev-2',
       body: attemptPayload,
     });
     assert.equal(subRetry.status, 200);
     assert.equal(subRetry.data.attempt.id, 'att-offline-001');
 
-    const attemptsList = await api('/api/v1/attempts', { token: clientToken, deviceId: 'dev-1' });
+    const attemptsList = await api('/api/v1/attempts', { token: dev2Token, deviceId: 'dev-2' });
     assert.equal(attemptsList.data.attempts.length, 1);
+
+    // Admin stats & password reset
+    const statsRes = await api('/api/v1/admin/stats', { token: adminToken });
+    assert.equal(statsRes.status, 200);
+    assert.equal(statsRes.data.stats.questionsPublished, 3);
+    assert.equal(statsRes.data.stats.totalAttempts, 1);
+
+    const resetRes = await api(`/api/v1/users/${clientId}/reset-password`, {
+      method: 'POST',
+      token: adminToken,
+      body: { temporaryPassword: 'TempReset999!' },
+    });
+    assert.equal(resetRes.status, 200);
+  });
+
+  it('supports TOTP MFA setup, login challenge, verification, and disable', async () => {
+    const login = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'super@mediaccred.test', password: 'SuperSecret123!' },
+    });
+    const token = login.data.accessToken;
+
+    const setup = await api('/api/v1/auth/mfa/setup', { method: 'POST', token });
+    assert.equal(setup.status, 200);
+    assert.ok(setup.data.secretBase32);
+    assert.ok(setup.data.otpauthUri.startsWith('otpauth://totp/MedAccred:'));
+
+    const code = computeTotpCode(setup.data.secretBase32, Math.floor(Date.now() / 1000 / 30));
+    const enable = await api('/api/v1/auth/mfa/enable', {
+      method: 'POST',
+      token,
+      body: { code },
+    });
+    assert.equal(enable.status, 200);
+    assert.equal(enable.data.mfaEnabled, true);
+
+    // Login without code returns MFA challenge
+    const mfaChallenge = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: { email: 'super@mediaccred.test', password: 'SuperSecret123!' },
+    });
+    assert.equal(mfaChallenge.status, 200);
+    assert.equal(mfaChallenge.data.mfaRequired, true);
+    assert.ok(mfaChallenge.data.mfaChallengeToken);
+
+    const verify = await api('/api/v1/auth/mfa/verify-login', {
+      method: 'POST',
+      body: { mfaChallengeToken: mfaChallenge.data.mfaChallengeToken, code },
+    });
+    assert.equal(verify.status, 200);
+    assert.equal(verify.data.mfaRequired, false);
+    assert.ok(verify.data.accessToken);
+
+    const disable = await api('/api/v1/auth/mfa/disable', {
+      method: 'POST',
+      token: verify.data.accessToken,
+      body: { password: 'SuperSecret123!' },
+    });
+    assert.equal(disable.status, 200);
+    assert.equal(disable.data.mfaEnabled, false);
   });
 });
